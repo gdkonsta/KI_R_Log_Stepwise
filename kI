@@ -1,0 +1,303 @@
+suppressPackageStartupMessages({
+  library(MASS)   
+  library(pROC)   
+})
+
+ALPHA_UNIVAR <- 0.05     
+THRESHOLD_MODE <- "youden"  
+EXPORT_CSV <- TRUE
+
+stop_if_missing <- function(x, nm) {
+  if (!exists(nm, inherits = TRUE)) stop(sprintf("Object '%s' not found in workspace.", nm))
+  invisible(x)
+}
+
+impute_simple <- function(dat) {
+  for (nm in names(dat)) {
+    if (nm == "TOD_bin") next
+    v <- dat[[nm]]
+
+    if (is.numeric(v) || is.integer(v)) {
+      if (anyNA(v)) {
+        med <- suppressWarnings(stats::median(v, na.rm = TRUE))
+        if (is.finite(med)) v[is.na(v)] <- med
+      }
+      dat[[nm]] <- v
+    } else {
+      v_chr <- as.character(v)
+      if (anyNA(v_chr)) {
+        tab <- table(v_chr, useNA = "no")
+        mode_val <- if (length(tab) > 0) names(tab)[which.max(tab)] else "missing"
+        v_chr[is.na(v_chr)] <- mode_val
+      }
+      dat[[nm]] <- factor(v_chr)
+    }
+  }
+  dat
+}
+
+remove_zero_variance <- function(dat) {
+  preds <- setdiff(names(dat), "TOD_bin")
+  nzv <- sapply(dat[preds], function(x) length(unique(x)) > 1)
+  dat[, c("TOD_bin", preds[nzv]), drop = FALSE]
+}
+
+univariable_p <- function(df, v) {
+  d <- df[, c("TOD_bin", v), drop = FALSE]
+  d <- d[!is.na(d[[v]]), , drop = FALSE]
+
+  if (nrow(d) < 20) return(NA_real_)
+  if (length(unique(d$TOD_bin)) < 2) return(NA_real_)
+
+  if (!(is.numeric(d[[v]]) || is.integer(d[[v]]))) d[[v]] <- factor(as.character(d[[v]]))
+
+  f <- reformulate(v, response = "TOD_bin")
+  m <- try(glm(f, data = d, family = binomial()), silent = TRUE)
+  if (inherits(m, "try-error")) return(NA_real_)
+
+  if (is.factor(d[[v]])) {
+    p_val <- try(drop1(m, test = "Chisq")[v, "Pr(>Chi)"], silent = TRUE)
+    if (inherits(p_val, "try-error")) return(NA_real_)
+    return(as.numeric(p_val))
+  } else {
+    sm <- summary(m)$coefficients
+    if (nrow(sm) < 2) return(NA_real_)
+    return(as.numeric(sm[2, "Pr(>|z|)"]))
+  }
+}
+
+calc_classification_metrics <- function(y_true, y_prob, threshold) {
+  y_pred <- ifelse(y_prob >= threshold, 1, 0)
+  cm <- table(Predicted = y_pred, Actual = y_true)
+
+  TP <- ifelse(!is.na(cm["1","1"]), cm["1","1"], 0)
+  TN <- ifelse(!is.na(cm["0","0"]), cm["0","0"], 0)
+  FP <- ifelse(!is.na(cm["1","0"]), cm["1","0"], 0)
+  FN <- ifelse(!is.na(cm["0","1"]), cm["0","1"], 0)
+
+  precision <- if ((TP + FP) == 0) NA_real_ else TP / (TP + FP)
+  recall    <- if ((TP + FN) == 0) NA_real_ else TP / (TP + FN)
+
+  f1 <- if (is.na(precision) || is.na(recall) || (precision + recall) == 0) {
+    NA_real_
+  } else {
+    2 * precision * recall / (precision + recall)
+  }
+
+  accuracy  <- (TP + TN) / (TP + TN + FP + FN)
+  errorrate <- 1 - accuracy
+
+  list(
+    confusion_matrix = cm,
+    TP = TP, FP = FP, TN = TN, FN = FN,
+    precision = precision,
+    recall = recall,
+    f1 = f1,
+    accuracy = accuracy,
+    error_rate = errorrate
+  )
+}
+
+fit_stepwise_pair <- function(df_use, set_name) {
+  null_mod <- glm(TOD_bin ~ 1, data = df_use, family = binomial())
+  full_mod <- glm(TOD_bin ~ ., data = df_use, family = binomial())
+
+  fwd <- stepAIC(
+    object = null_mod,
+    scope = list(lower = formula(null_mod), upper = formula(full_mod)),
+    direction = "forward",
+    trace = FALSE
+  )
+
+  bwd <- stepAIC(
+    object = full_mod,
+    direction = "backward",
+    trace = FALSE
+  )
+
+  list(
+    forward = list(model = fwd, title = paste0(set_name, " | forward")),
+    backward = list(model = bwd, title = paste0(set_name, " | backward"))
+  )
+}
+
+model_summary_table <- function(mod) {
+  ct <- summary(mod)$coefficients
+  out <- data.frame(
+    term = rownames(ct),
+    beta = ct[, "Estimate"],
+    SE   = ct[, "Std. Error"],
+    z    = ct[, "z value"],
+    p    = ct[, "Pr(>|z|)"],
+    OR   = exp(ct[, "Estimate"]),
+    row.names = NULL
+  )
+  out[order(out$p), , drop = FALSE]
+}
+
+stop_if_missing(KI_R, "KI_R")
+stop_if_missing(KI_R_subset, "KI_R_subset")
+
+y_var <- grep("^TOD", names(KI_R), value = TRUE)[1]
+if (is.na(y_var) || length(y_var) == 0) stop("error")
+
+df0 <- KI_R_subset
+if (!(y_var %in% names(df0))) df0[[y_var]] <- KI_R[[y_var]]
+
+if ("PAT_ID" %in% names(df0)) df0$PAT_ID <- NULL
+
+y_raw <- df0[[y_var]]
+if (is.factor(y_raw) || is.character(y_raw)) {
+  y_raw <- as.character(y_raw)
+  df0$TOD_bin <- ifelse(y_raw %in% c("1","tot","Tot","dead","Dead"), 1, 0)
+} else {
+  df0$TOD_bin <- as.numeric(y_raw)
+}
+
+df0 <- df0[!is.na(df0$TOD_bin), , drop = FALSE]
+df0[[y_var]] <- NULL
+
+cat("Outcome distribution (TOD_bin):\n")
+print(table(df0$TOD_bin))
+
+if (length(unique(df0$TOD_bin)) < 2) stop("Only one class in TOD_bin. Cannot fit logistic model/ROC.")
+
+preds <- setdiff(names(df0), "TOD_bin")
+
+uni_tab <- data.frame(
+  var = preds,
+  p = NA_real_,
+  stringsAsFactors = FALSE
+)
+
+for (i in seq_along(preds)) {
+  v <- preds[i]
+  uni_tab$p[i] <- univariable_p(df0, v)
+}
+
+uni_tab$n <- sapply(preds, function(v) sum(!is.na(df0[[v]])))
+uni_tab$events <- sapply(preds, function(v) sum(df0$TOD_bin == 1 & !is.na(df0[[v]])))
+
+uni_tab <- uni_tab[order(uni_tab$p), , drop = FALSE]
+cat("\nTop univariable results:\n")
+print(head(uni_tab, 30), row.names = FALSE)
+
+if (EXPORT_CSV) {
+  write.csv(uni_tab, "univariable_logistic_results.csv", row.names = FALSE)
+}
+
+sig_vars <- uni_tab$var[!is.na(uni_tab$p) & uni_tab$p < ALPHA_UNIVAR]
+cat("\nSignificant predictors (p <", ALPHA_UNIVAR, "): ", length(sig_vars), "\n", sep = "")
+print(sig_vars)
+
+if (length(sig_vars) == 0) stop("No significant predictors at ALPHA_UNIVAR. Consider increasing ALPHA_UNIVAR (e.g., 0.10).")
+
+print(sig_vars)
+
+if (length(sig_vars) == 0) stop("No predictors left after exclusions.")
+
+base_vars <- sig_vars
+
+sets <- list(
+  MELD_BMI = setdiff(base_vars, c("S_KREA_PRAE", "R_GEWICHT", "R_GROESSE")),
+  MELD_WG  = setdiff(base_vars, c("S_KREA_PRAE", "R_BMI")),
+  KREA_BMI = setdiff(base_vars, c("LAB_MELD", "R_GEWICHT", "R_GROESSE")),
+  KREA_WG  = setdiff(base_vars, c("LAB_MELD", "R_BMI"))
+)
+
+all_models <- list()
+
+for (nm in names(sets)) {
+  vars <- sets[[nm]]
+  df_use <- df0[, c("TOD_bin", vars), drop = FALSE]
+
+  df_use <- impute_simple(df_use)
+  df_use <- remove_zero_variance(df_use)
+
+  
+  pair <- fit_stepwise_pair(df_use, nm)
+
+  all_models[[paste0(nm, "_FORWARD")]]  <- list(model = pair$forward$model,  title = pair$forward$title,  data = df_use)
+  all_models[[paste0(nm, "_BACKWARD")]] <- list(model = pair$backward$model, title = pair$backward$title, data = df_use)
+}
+
+compare_tab <- do.call(rbind, lapply(all_models, function(x) {
+  p_hat <- predict(x$model, type = "response")
+  roc_obj <- roc(x$data$TOD_bin, p_hat, quiet = TRUE)
+  data.frame(
+    model = x$title,
+    AIC = AIC(x$model),
+    AUC = as.numeric(auc(roc_obj)),
+    formula = deparse(formula(x$model)),
+    stringsAsFactors = FALSE
+  )
+}))
+
+compare_tab <- compare_tab[order(compare_tab$AIC), , drop = FALSE]
+cat("\nModel comparison (sorted by AIC):\n")
+print(compare_tab, row.names = FALSE)
+
+if (EXPORT_CSV) {
+  write.csv(compare_tab, "stepwise_model_comparison.csv", row.names = FALSE)
+}
+
+best_title <- compare_tab$model[1]
+best_key <- names(all_models)[sapply(all_models, function(x) x$title == best_title)][1]
+best <- all_models[[best_key]]
+
+best_mod <- best$model
+best_df  <- best$data
+
+cat("\nBEST MODEL (lowest AIC):\n")
+cat("Name:   ", best_title, "\n", sep = "")
+cat("AIC:    ", compare_tab$AIC[1], "\n", sep = "")
+cat("AUC:    ", round(compare_tab$AUC[1], 3), "\n", sep = "")
+cat("Formula:", compare_tab$formula[1], "\n\n")
+
+coef_tab <- model_summary_table(best_mod)
+cat("Coefficients (sorted by p):\n")
+print(coef_tab, row.names = FALSE)
+
+if (EXPORT_CSV) {
+  write.csv(coef_tab, "best_stepwise_model_coefficients.csv", row.names = FALSE)
+}
+
+p_hat <- predict(best_mod, type = "response")
+roc_obj <- roc(best_df$TOD_bin, p_hat, quiet = TRUE)
+auc_val <- as.numeric(auc(roc_obj))
+
+
+metrics <- calc_classification_metrics(best_df$TOD_bin, p_hat, thr)
+
+cat("\nROC/AUC:\n")
+cat("AUC:", round(auc_val, 3), "\n")
+cat("Threshold (", THRESHOLD_MODE, "): ", round(thr, 3), "\n", sep = "")
+
+cat("\nConfusion matrix (Positive=1):\n")
+print(metrics$confusion_matrix)
+
+cat("\nClassification metrics:\n")
+cat("Precision :", round(metrics$precision, 3), "\n")
+cat("Recall    :", round(metrics$recall, 3), "\n")
+cat("F1 score  :", round(metrics$f1, 3), "\n")
+cat("Accuracy  :", round(metrics$accuracy, 3), "\n")
+cat("Error rate:", round(metrics$error_rate, 3), "\n")
+
+if (EXPORT_CSV) {
+  write.csv(
+    data.frame(
+      threshold_mode = THRESHOLD_MODE,
+      threshold = thr,
+      AUC = auc_val,
+      precision = metrics$precision,
+      recall = metrics$recall,
+      f1 = metrics$f1,
+      accuracy = metrics$accuracy,
+      error_rate = metrics$error_rate
+    ),
+    "best_model_metrics.csv",
+    row.names = FALSE
+  )
+}
+plot(roc_obj, main = paste0("ROC | ", best_title, " | AUC = ", round(auc_val, 3)))
+abline(a = 0, b = 1, lty = 2)
